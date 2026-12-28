@@ -93,17 +93,19 @@ def write_hosts(content):
 
 
 def strip_github_block(content):
-    """从hosts内容中移除GitHub加速工具添加的区块，返回清理后的内容"""
+    """从hosts内容中移除GitHub加速工具添加的区块，返回清理后的内容。
+    标记行兼容标准标记和带说明的变体标记（如"按延迟扫描选取最快IP"）。"""
     lines = content.split('\n')
     filtered = []
     in_github_block = False
     for line in lines:
         stripped = line.strip()
-        if stripped == GITHUB_HEADER:
-            in_github_block = True
-            continue
-        if stripped == GITHUB_FOOTER:
-            in_github_block = False
+        if 'GitHub加速工具' in line and '===' in line:
+            # 标记行（开始/结束/带说明的变体），直接跳过
+            if '结束' in stripped:
+                in_github_block = False
+            else:
+                in_github_block = True
             continue
         if in_github_block:
             continue
@@ -316,6 +318,20 @@ def main():
             None, "runas", sys.executable, None, None, 1
         )
         sys.exit(0)
+
+    # 启动时检测：备份文件存在说明上次使用后没有正常关闭（未恢复hosts）
+    if os.path.exists(BACKUP_PATH):
+        root = tk.Tk()
+        root.withdraw()
+        answer = tk.messagebox.askyesno(
+            "GitHub加速工具",
+            "检测到上次使用后没有正常关闭，hosts 仍处于加速状态。\n\n"
+            "是否立即恢复 hosts？\n"
+            "（选「否」则保持加速状态，稍后点关闭按钮可恢复）"
+        )
+        root.destroy()
+        if answer:
+            restore_hosts()
 
     root = tk.Tk()
     app = GitHubAcceleratorApp(root)
