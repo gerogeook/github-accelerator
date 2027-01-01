@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-GitHub加速工具 v2
-一键探测GitHub地址并修改hosts加速访问
+GitHub加速工具 v3
+一键探测GitHub地址（TCP测速选最快IP）并修改hosts加速访问
 关闭时自动恢复hosts（带进度条），恢复完成才退出
 """
 
@@ -115,15 +115,55 @@ def strip_github_block(content):
     return '\n'.join(filtered)
 
 
-def detect_github_ips():
-    """通过DNS解析探测GitHub各域名IP，失败则使用备用IP"""
+def test_ip_latency(ip, port=443, timeout=3):
+    """测试IP的TCP连接延迟（毫秒），返回延迟或None（超时/失败）"""
+    try:
+        start = time.time()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect((ip, port))
+        sock.close()
+        latency = (time.time() - start) * 1000
+        return round(latency, 1)
+    except Exception:
+        return None
+
+
+def detect_github_ips(progress_callback=None):
+    """探测GitHub各域名IP，TCP测速选取最快IP并返回其延迟。
+    progress_callback(fraction, domain, ip, latency) 在每个域名扫描完成后调用。
+    返回 { domain: {'ip': str, 'latency': float|None} }
+    """
     results = {}
-    for domain in GITHUB_DOMAINS:
+    for i, domain in enumerate(GITHUB_DOMAINS):
+        # 1. DNS解析获取候选IP
+        ips = []
         try:
             ip = socket.gethostbyname(domain)
-            results[domain] = [ip]
+            ips.append(ip)
         except socket.gaierror:
-            results[domain] = FALLBACK_IPS.get(domain, [])
+            ips = FALLBACK_IPS.get(domain, [])
+
+        # 2. 对每个候选IP做TCP连接测速
+        best_ip = None
+        best_latency = None
+        for ip in ips:
+            latency = test_ip_latency(ip)
+            if latency is not None:
+                if best_latency is None or latency < best_latency:
+                    best_latency = latency
+                    best_ip = ip
+
+        # 3. 全部超时则退回第一个IP
+        if best_ip is None and ips:
+            best_ip = ips[0]
+            best_latency = None
+
+        results[domain] = {'ip': best_ip or '', 'latency': best_latency}
+
+        if progress_callback:
+            progress_callback((i + 1) / len(GITHUB_DOMAINS), domain, best_ip or '', best_latency)
+
     return results
 
 
@@ -159,7 +199,7 @@ class GitHubAcceleratorApp:
     def __init__(self, root):
         self.root = root
         self.root.title("GitHub加速工具")
-        self.root.geometry("440x380")
+        self.root.geometry("460x620")
         self.root.resizable(False, False)
         self.root.configure(bg='#f5f5f5')
 
@@ -169,36 +209,61 @@ class GitHubAcceleratorApp:
         # 标题
         title_label = tk.Label(root, text="GitHub加速工具", font=('Microsoft YaHei', 18, 'bold'),
                               bg='#f5f5f5', fg='#24292e')
-        title_label.pack(pady=(20, 5))
+        title_label.pack(pady=(15, 5))
 
-        subtitle_label = tk.Label(root, text="一键探测GitHub地址并修改hosts", font=('Microsoft YaHei', 10),
+        subtitle_label = tk.Label(root, text="一键探测GitHub地址（测速选最快IP）并修改hosts",
+                                  font=('Microsoft YaHei', 10),
                                   bg='#f5f5f5', fg='#666')
-        subtitle_label.pack(pady=(0, 15))
+        subtitle_label.pack(pady=(0, 10))
 
         # 一键加速按钮
         self.btn_accelerate = tk.Button(root, text="一键加速", font=('Microsoft YaHei', 14, 'bold'),
                                         bg='#24292e', fg='white', activebackground='#2f3640',
                                         activeforeground='white', relief='flat', cursor='hand2',
                                         width=12, height=2, command=self.on_accelerate)
-        self.btn_accelerate.pack(pady=10)
+        self.btn_accelerate.pack(pady=5)
 
         # 进度条
-        self.progress = ttk.Progressbar(root, length=360, mode='determinate')
+        self.progress = ttk.Progressbar(root, length=420, mode='determinate')
         self.progress.pack(pady=(5, 5))
 
         # 状态标签
         self.status_label = tk.Label(root, text="就绪", font=('Microsoft YaHei', 10),
                                      bg='#f5f5f5', fg='#666')
-        self.status_label.pack(pady=5)
+        self.status_label.pack(pady=2)
+
+        # 扫描结果标题
+        result_header = tk.Label(root, text="扫描结果（延迟越低越快）", font=('Microsoft YaHei', 9),
+                                 bg='#f5f5f5', fg='#999')
+        result_header.pack(pady=(5, 2))
+
+        # 结果显示区
+        self.result_text = tk.Text(root, font=('Consolas', 9), height=14, width=60,
+                                   bg='#fafafa', fg='#333', relief='flat',
+                                   state='disabled', wrap='none',
+                                   highlightthickness=1, highlightbackground='#ddd')
+        self.result_text.pack(pady=(0, 5))
 
         # 关闭按钮
         self.btn_close = tk.Button(root, text="关闭（自动恢复hosts）", font=('Microsoft YaHei', 10),
                                    bg='#e1e4e8', fg='#24292e', relief='flat', cursor='hand2',
                                    command=self.on_close)
-        self.btn_close.pack(pady=(10, 15))
+        self.btn_close.pack(pady=(5, 10))
 
         # 处理关闭事件（右上角X）
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    def _append_result(self, line):
+        """向结果区追加一行"""
+        self.result_text.config(state='normal')
+        self.result_text.insert('end', line + '\n')
+        self.result_text.see('end')
+        self.result_text.config(state='disabled')
+
+    def _clear_results(self):
+        self.result_text.config(state='normal')
+        self.result_text.delete('1.0', 'end')
+        self.result_text.config(state='disabled')
 
     # ---------- 一键加速 ----------
     def on_accelerate(self):
@@ -207,38 +272,61 @@ class GitHubAcceleratorApp:
         self.is_accelerating = True
         self.btn_accelerate.config(state='disabled')
         self.progress['value'] = 0
-        self.status_label.config(text="正在探测GitHub地址...")
+        self.status_label.config(text="正在扫描GitHub地址...")
+        self._clear_results()
         threading.Thread(target=self.do_accelerate, daemon=True).start()
 
     def do_accelerate(self):
         try:
-            # 1. 探测IP
-            self.root.after(0, lambda: self.status_label.config(text="正在探测GitHub地址..."))
-            ip_map = detect_github_ips()
+            # 1. 扫描IP并测速
+            self.root.after(0, lambda: self.status_label.config(text="正在扫描GitHub地址..."))
 
-            # 2. 备份hosts
+            def scan_callback(fraction, domain, ip, latency):
+                self.root.after(0, lambda: self.progress.config(value=fraction * 50))
+                latency_str = f"{latency}ms" if latency is not None else "超时"
+                line = f"{domain:<42} {ip:<20} {latency_str}"
+                self.root.after(0, lambda l=line: self._append_result(l))
+
+            ip_map = detect_github_ips(scan_callback)
+
+            # 2. 找出最快的域名
+            fastest_domain = None
+            fastest_ip = None
+            fastest_latency = None
+            for domain, info in ip_map.items():
+                if info['latency'] is not None:
+                    if fastest_latency is None or info['latency'] < fastest_latency:
+                        fastest_latency = info['latency']
+                        fastest_ip = info['ip']
+                        fastest_domain = domain
+
+            if fastest_domain:
+                summary = f"\n{'─' * 62}\n最快: {fastest_domain} → {fastest_ip} ({fastest_latency}ms)\n"
+                self.root.after(0, lambda: self._append_result(summary))
+
+            # 3. 备份hosts
             self.root.after(0, lambda: self.status_label.config(text="正在备份hosts文件..."))
-            self.root.after(0, lambda: self.progress.config(value=10))
+            self.root.after(0, lambda: self.progress.config(value=55))
             time.sleep(0.3)
             backup_hosts()
 
-            # 3. 修改hosts
+            # 4. 修改hosts
             self.root.after(0, lambda: self.status_label.config(text="正在修改hosts文件..."))
 
             def progress_cb(fraction):
-                self.root.after(0, lambda: self.progress.config(value=10 + fraction * 80))
+                self.root.after(0, lambda: self.progress.config(value=55 + fraction * 35))
 
             apply_hosts(ip_map, progress_cb)
 
-            # 4. 刷新DNS
+            # 5. 刷新DNS
             self.root.after(0, lambda: self.status_label.config(text="正在刷新DNS缓存..."))
             self.root.after(0, lambda: self.progress.config(value=95))
             time.sleep(0.3)
             subprocess.run(['ipconfig', '/flushdns'], capture_output=True)
 
-            # 5. 完成
+            # 6. 完成
             self.root.after(0, lambda: self.progress.config(value=100))
-            self.root.after(0, lambda: self.status_label.config(text="加速完成！GitHub访问已优化。"))
+            self.root.after(0, lambda: self.status_label.config(text="加速完成！已选用最快IP。"))
             self.root.after(0, lambda: self.btn_accelerate.config(state='normal'))
 
         except Exception as e:
@@ -291,14 +379,15 @@ class GitHubAcceleratorApp:
 
 
 def apply_hosts(ip_map, progress_callback=None):
-    """应用hosts修改，带进度回调"""
+    """应用hosts修改（只写最快的IP）"""
     content = read_hosts()
     filtered = strip_github_block(content)
 
     new_entries = [GITHUB_HEADER]
     total = len(ip_map)
-    for i, (domain, ips) in enumerate(ip_map.items()):
-        for ip in ips:
+    for i, (domain, info) in enumerate(ip_map.items()):
+        ip = info['ip']
+        if ip:
             new_entries.append(f"{ip} {domain}")
         if progress_callback:
             progress_callback((i + 1) / total)
